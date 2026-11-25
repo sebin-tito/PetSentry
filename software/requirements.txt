@@ -1,0 +1,8 @@
+opencv-python
+numpy
+sounddevice
+tensorflow
+tensorflow-hub
+requests
+python-dotenv
+setuptools==80.9.0

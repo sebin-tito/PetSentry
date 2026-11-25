@@ -1,0 +1,13 @@
+# Python environment
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Secrets
+.env
+.env.*
+firmware/src/secrets.h
+# PlatformIO build files
+firmware/.pio/
