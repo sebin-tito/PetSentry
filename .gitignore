@@ -11,3 +11,7 @@ __pycache__/
 firmware/src/secrets.h
 # PlatformIO build files
 firmware/.pio/
+
+ai video.mp4
+
+.vscode/

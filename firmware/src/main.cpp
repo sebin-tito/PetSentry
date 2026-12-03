@@ -2,6 +2,7 @@
 #include "esp_camera.h"
 #include "img_converters.h"
 #include <WiFi.h>
+#include <driver/i2s.h>
 
 // ===== YOUR CAMERA PINS =====
 #define XCLK_GPIO_NUM    15
@@ -24,10 +25,74 @@
 #define PWDN_GPIO_NUM    -1
 #define RESET_GPIO_NUM   -1
 
+// ===== INMP441 PINS (I2S_NUM_1) =====
+#define I2S_WS           1
+#define I2S_SCK          20
+#define I2S_SD           21
+#define I2S_PORT         I2S_NUM_1
+#define I2S_SAMPLE_RATE  16000
+
 // ===== WIFI =====
 #include "secrets.h"
 
 WiFiServer server(80);
+bool mic_ok = false;
+
+bool initMicrophone() {
+  const i2s_config_t i2s_config = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
+    .sample_rate = I2S_SAMPLE_RATE,
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
+    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+    .dma_buf_count = 4,
+    .dma_buf_len = 256,
+    .use_apll = false,
+    .tx_desc_auto_clear = false,
+    .fixed_mclk = 0
+  };
+
+  const i2s_pin_config_t pin_config = {
+    .bck_io_num = I2S_SCK,
+    .ws_io_num = I2S_WS,
+    .data_out_num = I2S_PIN_NO_CHANGE,
+    .data_in_num = I2S_SD
+  };
+
+  if (i2s_driver_install(I2S_PORT, &i2s_config, 0, NULL) != ESP_OK) {
+    Serial.println("MIC FAILED: driver install");
+    return false;
+  }
+
+  if (i2s_set_pin(I2S_PORT, &pin_config) != ESP_OK) {
+    Serial.println("MIC FAILED: pin config");
+    return false;
+  }
+
+  i2s_zero_dma_buffer(I2S_PORT);
+  Serial.println("MIC OK");
+  return true;
+}
+
+void logMicSampleIfReady() {
+  if (!mic_ok) return;
+
+  static unsigned long last_print = 0;
+  int32_t sample = 0;
+  size_t bytes_read = 0;
+
+  // Non-blocking read so camera & Wi-Fi stay responsive
+  esp_err_t res = i2s_read(I2S_PORT, &sample, sizeof(sample), &bytes_read, 0);
+  if (res == ESP_OK && bytes_read == sizeof(sample)) {
+    if (millis() - last_print >= 100) {
+      last_print = millis();
+      int32_t clean_sample = sample >> 8;
+      Serial.print("MIC: ");
+      Serial.println(clean_sample);
+    }
+  }
+}
 
 void setup() {
   Serial.begin(115200);
@@ -76,8 +141,11 @@ void setup() {
 
   Serial.println("CAMERA OK");
 
+  // INMP441 MICROPHONE
+  mic_ok = initMicrophone();
+
   // WIFI
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD); 
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   Serial.print("Connecting WiFi");
 
@@ -96,6 +164,7 @@ void setup() {
 }
 
 void loop() {
+  logMicSampleIfReady();
 
   WiFiClient client = server.available();
 
@@ -107,6 +176,7 @@ void loop() {
   unsigned long timeout = millis();
 
   while (client.connected() && !client.available()) {
+    logMicSampleIfReady();
     if (millis() - timeout > 3000) {
       client.stop();
       return;
@@ -149,6 +219,7 @@ void loop() {
     client.println();
 
     while (client.connected()) {
+      logMicSampleIfReady();
 
       camera_fb_t *fb = esp_camera_fb_get();
 
