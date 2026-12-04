@@ -13,7 +13,7 @@ os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 
 import cv2
 import numpy as np
-import sounddevice as sd
+import serial
 import threading
 import time
 import csv
@@ -21,6 +21,7 @@ from collections import deque
 import requests
 import tensorflow as tf
 import tensorflow_hub as hub
+from pathlib import Path
 from dotenv import load_dotenv
 
 
@@ -28,17 +29,25 @@ from dotenv import load_dotenv
 # CONFIGURATION - TWEAK HERE
 # ==============================================================================
 # Set to "test_dog.mp4" (or your video file name) OR set to 0 for live webcam
-VIDEO_SOURCE = "http://10.237.228.35/stream"
+VIDEO_SOURCE = "http://10.66.131.35/stream"
+
+# Load .env from the same directory as this Python file
+ENV_PATH = Path(__file__).resolve().parent / ".env"
+load_dotenv(ENV_PATH, override=True)
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-TELEGRAM_ENABLED = bool(
-    TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID
-)
+TELEGRAM_ENABLED = bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)
 
-if not TELEGRAM_ENABLED:
-    print("[Telegram disabled] Configure credentials in .env")
+if TELEGRAM_ENABLED:
+    print("[Telegram] Credentials loaded successfully.")
+else:
+    print("[Telegram] Credentials missing!")
+
+    print("ENV file exists:", ENV_PATH.exists())
+    print("Bot token loaded:", bool(TELEGRAM_BOT_TOKEN))
+    print("Chat ID loaded:", bool(TELEGRAM_CHAT_ID))
 
 # --- Disturbance Thresholds (10-Second Rolling Window) ---
 WINDOW_SECONDS = 10.0
@@ -80,24 +89,33 @@ def send_telegram_photo(image_path, caption):
             print(f"[Telegram photo send failed] {e}")
     threading.Thread(target=_send, daemon=True).start()
 
+
 # ---------------- Shared Audio State ----------------
+
+SERIAL_PORT = "COM3"
+SERIAL_BAUD = 921600
+RAW_SR = 16000
+
 audio_rms = 0.0
 audio_events = 0
 audio_lock = threading.Lock()
 
-AUDIO_THRESHOLD = 0.1
+AUDIO_THRESHOLD = 0.05
 _was_above = False
 event_timestamps = []
 
-RAW_SR = 44100
 audio_raw_blocks = deque(maxlen=40)
 
 # ---------------- Shared Vision & Classification State ----------------
+
 current_top_class = "..."
 current_top_score = 0.0
 is_dog_sound = False
 
-DOG_SOUND_CLASSES = {"Bark", "Bow-wow", "Yip", "Howl", "Growling", "Whimper (dog)", "Dog"}
+DOG_SOUND_CLASSES = {
+    "Bark", "Bow-wow", "Yip", "Howl",
+    "Growling", "Whimper (dog)", "Dog"
+}
 DOG_CONFIDENCE_THRESHOLD = 0.15
 
 # SSD Vision Parameters
@@ -107,65 +125,160 @@ is_dog_visible = False
 current_dog_score = 0.0
 latest_dog_boxes = []
 
-state_lock = threading.Lock() 
+state_lock = threading.Lock()
 latest_frame = None
 current_motion_pct = 0.0
 current_motion_label = "unknown"
 last_disturbance_time = None
 start_time = time.time()
 
-# ---------------- Audio Processing ----------------
-def audio_callback(indata, frames, time_info, status):
-    global audio_rms, audio_events, _was_above
-    block = indata.flatten().astype(np.float32)
-    rms = float(np.sqrt(np.mean(block**2)))
-    with audio_lock:
-        audio_rms = rms
-        audio_raw_blocks.append(block)
 
-        is_above = rms > AUDIO_THRESHOLD
-        if is_above and not _was_above:
-            if is_dog_sound:
-                audio_events += 1
-                event_timestamps.append(time.time())
-        _was_above = is_above
+# ---------------- ESP32 SERIAL AUDIO INPUT ----------------
+
+def serial_audio_reader(ser):
+    global audio_rms, audio_events, _was_above
+
+    print("Receiving audio from ESP32...")
+    carry = b""
+
+    while ser.is_open:
+        try:
+            data = ser.read(1024)
+
+            if not data:
+                continue
+
+            data = carry + data
+
+            if len(data) % 2:
+                carry = data[-1:]
+                data = data[:-1]
+            else:
+                carry = b""
+
+            if not data:
+                continue
+
+            block = np.frombuffer(data, dtype="<i2")
+            block = block.astype(np.float32) / 32768.0
+
+            rms = float(np.sqrt(np.mean(block ** 2)))
+
+            with audio_lock:
+                audio_rms = rms
+                audio_raw_blocks.append(block)
+
+                is_above = rms > AUDIO_THRESHOLD
+
+                if is_above and not _was_above:
+                    with state_lock:
+                        dog_now = is_dog_sound
+
+                    if dog_now:
+                        audio_events += 1
+                        event_timestamps.append(time.time())
+
+                _was_above = is_above
+
+        except Exception as e:
+            if ser.is_open:
+                print(f"[Serial audio error] {e}")
+            break
+
+
 
 def start_audio_stream():
-    try:
-        stream = sd.InputStream(channels=1, samplerate=RAW_SR, blocksize=2205, callback=audio_callback)
-        stream.start()
-        return stream
-    except Exception as e:
-        print(f"[Audio warning] Could not start mic stream: {e}")
-        return None
+
+    global ser
+
+    print("[AUDIO] Connecting to ESP32 on COM3...")
+
+    ser = serial.Serial(
+        SERIAL_PORT,
+        SERIAL_BAUD,
+        timeout=1
+    )
+
+    print("[AUDIO] Waiting for ESP32 READY signal...")
+
+    ready = False
+    deadline = time.time() + 30
+
+    while time.time() < deadline:
+
+        line = ser.readline()
+
+        if b"READY" in line:
+            ready = True
+            break
+
+    if not ready:
+        ser.close()
+        raise RuntimeError("ESP32 did not send READY")
+
+    print("[AUDIO] ESP32 ready. Starting microphone...")
+
+    ser.write(b"START_AUDIO\n")
+    ser.flush()
+
+    audio_thread = threading.Thread(
+        target=serial_audio_reader,
+        args=(ser,),
+        daemon=True
+    )
+
+    audio_thread.start()
+
+    print("[AUDIO] Microphone streaming started.")
+
+
+
+# ---------------- Audio Processing ----------------
 
 def resample_to_16k(audio, orig_sr=RAW_SR, target_sr=16000):
+    if orig_sr == target_sr:
+        return audio.astype(np.float32)
+
     duration = len(audio) / orig_sr
     target_len = int(duration * target_sr)
+
     if target_len < 1:
         return np.zeros(1, dtype=np.float32)
+
     x_old = np.linspace(0, duration, num=len(audio))
     x_new = np.linspace(0, duration, num=target_len)
+
     return np.interp(x_new, x_old, audio).astype(np.float32)
+
 
 def yamnet_worker():
     global current_top_class, current_top_score, is_dog_sound
 
     print("Loading YAMNet audio classifier...")
+
     model = hub.load("https://tfhub.dev/google/yamnet/1")
+
     class_map_path = model.class_map_path().numpy().decode("utf-8")
+
     with open(class_map_path, newline="") as f:
-        class_names = [row["display_name"] for row in csv.DictReader(f)]
+        class_names = [
+            row["display_name"]
+            for row in csv.DictReader(f)
+        ]
+
     print("YAMNet ready.")
 
     while True:
-        time.sleep(1.0)
+        time.sleep(0.48)
+
         with audio_lock:
-            if len(audio_raw_blocks) == 0:
+            if not audio_raw_blocks:
                 continue
+
             chunk = np.concatenate(list(audio_raw_blocks))
 
         audio_16k = resample_to_16k(chunk)
+
         try:
             scores, _, _ = model(audio_16k)
         except Exception as e:
@@ -179,7 +292,8 @@ def yamnet_worker():
         top_score = float(mean_scores[top_indices[0]])
 
         dog_hit = any(
-            class_names[i] in DOG_SOUND_CLASSES and mean_scores[i] >= DOG_CONFIDENCE_THRESHOLD
+            class_names[i] in DOG_SOUND_CLASSES
+            and mean_scores[i] >= DOG_CONFIDENCE_THRESHOLD
             for i in top_indices
         )
 
@@ -187,6 +301,7 @@ def yamnet_worker():
             current_top_class = top_class
             current_top_score = top_score
             is_dog_sound = dog_hit
+
 
 # ---------------- Vision Processing (SSD MobileNet V2) ----------------
 def ssd_vision_worker():
@@ -575,6 +690,7 @@ def main():
         has_enough_audio = recent_audio_count >= MIN_AUDIO_EVENTS
 
         if has_enough_motion and has_enough_audio:
+        #if has_enough_audio:
             if not disturbance_active:
                 msg = (f"🚨 DISTURBANCE DETECTED! "
                        f"Motion spikes: {recent_motion_count}/{MIN_MOTION_EVENTS} | "
@@ -634,8 +750,9 @@ def main():
 
     cap.release()
     cv2.destroyAllWindows()
-    if stream:
-        stream.stop()
+    if stream and stream.is_open:
+        stream.close()
+        print("ESP32 audio connection closed.")
 
 if __name__ == "__main__":
     main()
